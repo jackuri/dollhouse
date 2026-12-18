@@ -17,6 +17,8 @@ p { margin: 8px 0; max-width: 34em; line-height: 1.5; color: #a8a294; }
 #bar { width: min(320px, 70vw); height: 3px; margin: 28px 0 10px; background: #2a2622; }
 #fill { width: 0; height: 100%; background: #c79a5b; transition: width .2s; }
 #touch { color: #e0a070; }
+#again { margin-top: 18px; padding: 10px 26px; font: inherit; font-size: 18px; color: #ffefcc; background: #2a1c16; border: 1px solid #c79a5b; cursor: pointer; }
+#again:hover, #again:focus { background: #402a20; }
 </style>
 </head>
 <body>
@@ -26,21 +28,71 @@ p { margin: 8px 0; max-width: 34em; line-height: 1.5; color: #a8a294; }
   <p>Four tiny dolls, one giant hunter, a dark house in a storm.</p>
   <div id="bar" role="progressbar" aria-label="Loading"><div id="fill"></div></div>
   <p id="say">Loading...</p>
+  <button id="again" hidden>Try again</button>
   <p id="touch" hidden>This game needs a keyboard or a controller, so a computer is best. On a phone, connect a controller first.</p>
 </div>
 <script src="index.js"></script>
 <script>
-const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2074988,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2075772,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
 const load = document.getElementById('load'), fill = document.getElementById('fill'), say = document.getElementById('say');
 if (matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) document.getElementById('touch').hidden = false;
-function fail(text) { say.textContent = text; say.style.color = '#e07060'; load.style.display = 'flex'; }
-const missing = Engine.getMissingFeatures({ threads: false });
+const again = document.getElementById('again');
+again.onclick = () => location.reload();
+let failed = false, opening = false;
+function front() {  // the canvas covers everything in full screen: leave it, or the message can't be seen
+  const out = document.exitFullscreen || document.webkitExitFullscreen;
+  if (out && (document.fullscreenElement || document.webkitFullscreenElement)) { const p = out.call(document); if (p) p.catch(() => {}); }
+  load.style.display = 'flex';
+}
+function fail(text) { failed = true; front(); say.textContent = text; say.style.color = '#e07060'; again.hidden = false; again.focus(); }
+// A download or the engine failing inside its own loader is never reported to anyone: it only ends up here.
+addEventListener('unhandledrejection', (e) => {
+  if (opening || failed || gone) return;
+  console.error(e.reason);
+  fail('The game could not load. Check the internet connection and try again.');
+});
+
+// How carefully to treat this computer's graphics card. If the card drops out (the browser "loses the context"), the page
+// reloads one step more careful, and remembers the step that worked.
+//   0: the materials are compiled many at a time    1: a few at a time, everything the plain picture needs, before the start
+//   2: no head start (the game makes them one by one, which takes a minute or more), plainest picture
+const CARE = 'dollhouse-care';
+let care = Number(new URLSearchParams(location.search).get('care')) || 0;
+try {  // a week later it tries the better picture again: the card may only have had a bad day
+  const [level, when] = (localStorage.getItem(CARE) || '').split(' ');
+  if (Date.now() - Number(when) < 7 * 864e5) care = Math.max(care, Number(level) || 0);
+} catch (e) { /* no storage: the address carries it */ }
+if (!care && navigator.deviceMemory && navigator.deviceMemory <= 4) care = 1;
+care = Math.min(2, Math.max(0, Math.floor(care) || 0));
+let gone = false, playing = false, since = 0;
+function cardGone() {
+  // The graphics card dropped out: once is enough, however many things notice.
+  if (gone) return;
+  gone = true;
+  const late = playing && performance.now() - since > 120000;  // long after loading: something else did it, so same care
+  const next = late ? care : care + 1;
+  console.warn('DH WEB the graphics card dropped out at care ' + care);
+  if (next > 2) return fail('This computer\'s graphics card keeps stopping. Close other tabs and games, restart the browser and try again. Updating the graphics driver often helps too.');
+  if (next > care) {
+    try { localStorage.setItem(CARE, next + ' ' + Date.now()); } catch (e) {
+      const u = new URL(location.href);
+      u.searchParams.set('care', String(next));
+      again.onclick = () => location.replace(u);
+    }
+  }
+  if (playing) return fail('The graphics card stopped for a moment, so the game has to start again.' + (next > care ? ' It will use a plainer picture.' : ''));
+  front();
+  say.textContent = 'The graphics card needs a gentler start. Trying again...';
+  setTimeout(() => again.onclick(), 1500);
+}
+const missing = Engine.getMissingFeatures({ threads: false }).filter((m) => !m.startsWith('WebGL2'));  // the real canvas decides that, below
 // Two things load together: the game, and its materials. The game makes about 280 shader programs and waits for each in
 // turn, which took a minute. materials.json holds the same programs (recorded from real runs by
 // tools/dollhouse/web). They are compiled here all at once, on the game's own canvas; when the game makes a program we
 // already have, it gets the finished one. Anything not in the file is compiled by the game as usual.
 const parts = { game: 0, looks: 0 };
 function show(text) {
+  if (gone || failed) return;  // that message stays
   const part = parts.game * 0.4 + parts.looks * 0.6;
   fill.style.width = (part * 100) + '%';
   say.textContent = text || 'Loading... ' + Math.round(part * 100) + '%';
@@ -62,14 +114,12 @@ function answerQuickly(gl) {
   gl.isEnabled = (q) => (q === SCISSOR ? clip : isEnabled.call(gl, q));
   gl.getParameter = (q) => (q === SCISSOR ? clip : getParameter.call(gl, q));
 }
-async function materials() {
+async function materials(gl) {
   const t0 = performance.now();
-  const asked = fetch('materials.json');
-  const gl = document.getElementById('canvas').getContext('webgl2', { alpha: false, depth: true, stencil: false, antialias: false,
-    premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
-  if (gl) answerQuickly(gl);
-  const par = gl && gl.getExtension('KHR_parallel_shader_compile');
-  if (!par) return;  // nothing gained: the game compiles them itself
+  const asked = care < 2 ? fetch('materials.json') : Promise.reject(new Error('not needed'));
+  asked.catch(() => {});  // it is only waited for below
+  const par = gl.getExtension('KHR_parallel_shader_compile');
+  if (!par || care >= 2) return;  // nothing gained, or this card can't take it: the game compiles them itself
   const data = await (await asked).json();
   gl.getSupportedExtensions().forEach((e) => { if (e !== 'WEBGL_lose_context') gl.getExtension(e); });
   const full = data.texts.map((t) => {
@@ -80,33 +130,52 @@ async function materials() {
   const shaders = new Map(), ready = new Map();
   const shader = (kind, n) => {
     const key = kind + ':' + n;
-    if (!shaders.has(key)) { const s = gl.createShader(kind); gl.shaderSource(s, full[n]); gl.compileShader(s); shaders.set(key, s); }
+    if (!shaders.has(key)) { const s = raw.createShader(kind); raw.shaderSource(s, full[n]); raw.compileShader(s); shaders.set(key, s); }
     return shaders.get(key);
   };
   const name = (attribs, varyings) => JSON.stringify([Object.keys(attribs).sort().map((n) => [n, attribs[n]]), varyings]);
-  const made = data.programs.map(([v, f, attribs, varyings]) => {
-    const p = gl.createProgram();
-    gl.attachShader(p, shader(gl.VERTEX_SHADER, v));
-    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, f));
-    for (const n in attribs) gl.bindAttribLocation(p, attribs[n], n);
-    if (varyings) gl.transformFeedbackVaryings(p, varyings[0], varyings[1]);
-    gl.linkProgram(p);
+  const raw = {};  // the calls as they are now: handOver() changes them for the game
+  for (const f of ['createProgram', 'attachShader', 'bindAttribLocation', 'transformFeedbackVaryings', 'linkProgram', 'getProgramParameter', 'createShader', 'shaderSource', 'compileShader']) raw[f] = gl[f].bind(gl);
+  const make = ([v, f, attribs, varyings]) => {
+    const p = raw.createProgram();
+    raw.attachShader(p, shader(gl.VERTEX_SHADER, v));
+    raw.attachShader(p, shader(gl.FRAGMENT_SHADER, f));
+    for (const n in attribs) raw.bindAttribLocation(p, attribs[n], n);
+    if (varyings) raw.transformFeedbackVaryings(p, varyings[0], varyings[1]);
+    raw.linkProgram(p);
     const key = v + ',' + f + ',' + name(attribs, varyings);
     (ready.get(key) || ready.set(key, []).get(key)).push(p);
     return p;
-  });
-  const now = made.slice(0, data.first || made.length);  // the title screen's; the rest finish while people look at the menu
-  let going = now;
-  while (going.length && !gl.isContextLost()) {
-    await new Promise((r) => setTimeout(r, 100));
-    going = going.filter((p) => !gl.getProgramParameter(p, par.COMPLETION_STATUS_KHR));
-    parts.looks = 1 - going.length / now.length;
-    show();
-  }
-  const bad = now.filter((p) => !gl.getProgramParameter(p, gl.LINK_STATUS));
+  };
+  // Only so many at a time: all 460 at once is too much for a small graphics chip or little memory, and the card drops out.
+  const compile = async (list, width, pause, done) => {
+    const waiting = list.slice(), all = [];
+    let going = [];
+    while ((waiting.length || going.length) && !gl.isContextLost()) {
+      while (waiting.length && going.length < width) { const p = make(waiting.shift()); going.push(p); all.push(p); }
+      await new Promise((r) => setTimeout(r, pause));
+      going = going.filter((p) => !gl.isContextLost() && !raw.getProgramParameter(p, par.COMPLETION_STATUS_KHR));
+      if (done) done(1 - (waiting.length + going.length) / list.length);
+    }
+    return all;
+  };
+  const cores = navigator.hardwareConcurrency || 4;
+  // the title screen's, or for a careful start all that the plainest picture uses (or everything, while recording)
+  const pick = (from, to) => data.programs.slice(from, to);
+  const first = window.dhAsked ? data.programs : care && data.plain ? data.plain.map((n) => data.programs[n]) : pick(0, data.first || data.programs.length);
+  const width = care ? Math.max(2, Math.min(4, cores >> 2)) : Math.max(2, Math.min(16, cores - 2));
+  const made = await compile(first, width, 30, (part) => { parts.looks = part; show(); });
+  if (gl.isContextLost()) return;
+  const bad = made.filter((p) => !raw.getProgramParameter(p, gl.LINK_STATUS));
   if (bad.length) console.warn('DH WEB ' + bad.length + ' materials failed: ' + gl.getProgramInfoLog(bad[0]));
-  console.log('DH WEB ' + now.length + ' of ' + made.length + ' materials ready in ' + Math.round(performance.now() - t0) + ' ms');
+  console.log('DH WEB ' + made.length + ' of ' + data.programs.length + ' materials ready in ' + Math.round(performance.now() - t0) + ' ms, care ' + care);
   handOver(gl, new Map(full.map((t, n) => [t, n])), ready, name);
+  if (care || window.dhAsked) return;
+  // While people look at the menu: what a match uses (the game waits for these before one starts), then the plainer pictures'.
+  let set = false;
+  window.dhReady = () => set || gone;
+  return () => compile(pick(data.first, data.play), width, 30).then(() => { set = true; return compile(pick(data.play), Math.max(1, Math.min(4, cores >> 2)), 60); })
+    .catch((e) => { set = true; console.warn('DH WEB materials', e); });
 }
 function handOver(gl, number, ready, name) {
   // The game's own program objects stay as they are; each one that matches carries the finished one (.made), and every call
@@ -124,6 +193,7 @@ function handOver(gl, number, ready, name) {
   wrap('transformFeedbackVaryings', (p, v, m) => { p.varyings = [v, m]; own.transformFeedbackVaryings(p, v, m); });
   wrap('linkProgram', (p) => {
     const two = p.parts || [];
+    if (window.dhAsked) window.dhAsked.push({ s: two.map((s) => s.text), a: p.attribs || {}, v: p.varyings || null });  // for record.sh
     const of = (kind) => (two.find((s) => own.getShaderParameter(s, gl.SHADER_TYPE) === kind) || {}).known;
     const have = ready.get(of(gl.VERTEX_SHADER) + ',' + of(gl.FRAGMENT_SHADER) + ',' + name(p.attribs || {}, p.varyings || null));
     if (have && have.length && own.getProgramParameter(have[0], gl.LINK_STATUS)) { p.made = have.pop(); used++; return; }
@@ -137,21 +207,42 @@ function handOver(gl, number, ready, name) {
     wrap(f, (p, ...x) => own[f](p && p.made ? p.made : p, ...x));
   wrap('deleteProgram', (p) => { if (p && p.made) own.deleteProgram(p.made); own.deleteProgram(p); });
 }
+const canvas = document.getElementById('canvas');
+canvas.addEventListener('webglcontextlost', (e) => {  // before the game's own listener, which only shows a bare alert
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  cardGone();
+});
+const gl = missing.length ? null : canvas.getContext('webgl2', { alpha: false, depth: true, stencil: false, antialias: false,
+  premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: care ? 'default' : 'high-performance' });
 if (missing.length) {
   fail('This browser is missing something the game needs: ' + missing.join(', ') + '. Try an up-to-date Chrome, Edge or Firefox.');
+} else if (!gl) {
+  fail(care ? 'The browser has paused 3D here because the graphics card stopped. Wait two minutes, then try again. If it stays like this, close the browser completely and open it again.' : 'The browser couldn\'t use this computer\'s graphics card. Restart the browser and try again. If that doesn\'t help, turn on "graphics acceleration" in the browser\'s settings.');
 } else {
+  answerQuickly(gl);
+  if (care) config.args = ['--', '--dh-web-least=3'].concat((config.args || []).filter((a) => a !== '--'));
   const engine = new Engine(config);
-  const warm = materials().catch((e) => console.warn('DH WEB materials', e)).then(() => { parts.looks = 1; show(); });
+  const warm = materials(gl).catch((e) => console.warn('DH WEB materials', e)).then((rest) => { parts.looks = 1; show(); return rest; });
   const start = engine.start.bind(engine);
   engine.start = async () => {  // startGame loads the files, then starts: hold that until the materials are ready
-    await warm;
-    show('Opening the house...');
+    const rest = await warm;
+    if (gone || gl.isContextLost()) { cardGone(); return new Promise(() => {}); }  // the page is about to reload
+    show(care < 2 ? 'Opening the house...' : 'Opening the house. This computer needs a minute or two, and the page may seem stuck...');
     await new Promise((r) => setTimeout(r, 50));  // let that be drawn
+    opening = true;
     await start();
+    if (rest) rest();
   };
   engine.startGame({ onProgress: (now, total) => { if (total > 0) { parts.game = Math.min(1, now / total); show(); } } })
-    .then(() => { load.style.display = 'none'; document.getElementById('canvas').focus(); },
-      (e) => { console.error(e); fail('The game could not start: ' + (e && e.message ? e.message : e)); });
+    .then(() => {
+      if (gone) return;
+      if (gl.isContextLost()) return cardGone();
+      load.style.display = 'none';
+      canvas.focus();
+      setTimeout(() => { playing = true; since = performance.now(); }, 4000);  // a card that can't take it drops out right away: that retries by itself
+    },
+      (e) => { console.error(e); if (gone || gl.isContextLost()) cardGone(); else fail('The game could not start: ' + (e && e.message ? e.message : e)); });
 }
 </script>
 </body>
