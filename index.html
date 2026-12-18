@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>The Dollhouse</title>
+<meta name="description" content="Four tiny dolls, one giant hunter, a dark dollhouse in a storm. Find 3 Heart Keys and escape.">
+
+<style>
+html, body { margin: 0; height: 100%; background: #050507; overflow: hidden; touch-action: none; }
+#canvas { display: block; width: 100%; height: 100%; outline: none; }
+#load { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  padding: 24px; box-sizing: border-box; background: #050507; color: #d9d4c7; text-align: center;
+  font-family: "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif; }
+h1 { margin: 0 0 6px; font-weight: 400; font-size: clamp(30px, 6vw, 54px); }
+p { margin: 8px 0; max-width: 34em; line-height: 1.5; color: #a8a294; }
+#bar { width: min(320px, 70vw); height: 3px; margin: 28px 0 10px; background: #2a2622; }
+#fill { width: 0; height: 100%; background: #c79a5b; transition: width .2s; }
+#touch { color: #e0a070; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="0">Your browser can't show this game.</canvas>
+<div id="load">
+  <h1>The Dollhouse</h1>
+  <p>Four tiny dolls, one giant hunter, a dark house in a storm.</p>
+  <div id="bar" role="progressbar" aria-label="Loading"><div id="fill"></div></div>
+  <p id="say">Loading...</p>
+  <p id="touch" hidden>This game needs a keyboard or a controller, so a computer is best. On a phone, connect a controller first.</p>
+</div>
+<script src="index.js"></script>
+<script>
+const config = {"args":[],"canvasResizePolicy":2,"emscriptenPoolSize":8,"ensureCrossOriginIsolationHeaders":true,"executable":"index","experimentalVK":false,"fileSizes":{"index.pck":2074076,"index.wasm":39514754},"focusCanvas":true,"gdextensionLibs":[],"godotPoolSize":4};
+const load = document.getElementById('load'), fill = document.getElementById('fill'), say = document.getElementById('say');
+if (matchMedia('(pointer: coarse)').matches && !matchMedia('(any-pointer: fine)').matches) document.getElementById('touch').hidden = false;
+function fail(text) { say.textContent = text; say.style.color = '#e07060'; load.style.display = 'flex'; }
+const missing = Engine.getMissingFeatures({ threads: false });
+// Two things load together: the game, and its materials. The game makes about 280 shader programs and waits for each in
+// turn, which took a minute. materials.json holds the same programs (recorded from real runs by
+// tools/dollhouse/web). They are compiled here all at once, on the game's own canvas; when the game makes a program we
+// already have, it gets the finished one. Anything not in the file is compiled by the game as usual.
+const parts = { game: 0, looks: 0 };
+function show(text) {
+  const part = parts.game * 0.4 + parts.looks * 0.6;
+  fill.style.width = (part * 100) + '%';
+  say.textContent = text || 'Loading... ' + Math.round(part * 100) + '%';
+}
+// The engine sets eight volumes and a speed on every playing sound all the time, changed or not, and each set is slow.
+{
+  const value = Object.getOwnPropertyDescriptor(AudioParam.prototype, 'value');
+  Object.defineProperty(AudioParam.prototype, 'value', { ...value, set(v) {
+    if (this.lastSet !== v) { this.lastSet = v; value.set.call(this, v); }
+  } });
+}
+function answerQuickly(gl) {
+  // Every frame the engine asks whether clipping is on, and the browser stops everything to find out (about 12 ms).
+  // Every change goes through here, so the answer is already known.
+  let clip = false;
+  const { enable, disable, isEnabled, getParameter } = gl, SCISSOR = gl.SCISSOR_TEST;
+  gl.enable = (q) => { if (q === SCISSOR) clip = true; enable.call(gl, q); };
+  gl.disable = (q) => { if (q === SCISSOR) clip = false; disable.call(gl, q); };
+  gl.isEnabled = (q) => (q === SCISSOR ? clip : isEnabled.call(gl, q));
+  gl.getParameter = (q) => (q === SCISSOR ? clip : getParameter.call(gl, q));
+}
+async function materials() {
+  const t0 = performance.now();
+  const asked = fetch('materials.json');
+  const gl = document.getElementById('canvas').getContext('webgl2', { alpha: false, depth: true, stencil: false, antialias: false,
+    premultipliedAlpha: true, preserveDrawingBuffer: false, powerPreference: 'high-performance' });
+  if (gl) answerQuickly(gl);
+  const par = gl && gl.getExtension('KHR_parallel_shader_compile');
+  if (!par) return;  // nothing gained: the game compiles them itself
+  const data = await (await asked).json();
+  gl.getSupportedExtensions().forEach((e) => { if (e !== 'WEBGL_lose_context') gl.getExtension(e); });
+  const full = data.texts.map((t) => {
+    const out = [];
+    for (let i = 0; i < t.length; i += 2) for (let k = 0; k < t[i + 1]; k++) out.push(data.lines[t[i] + k]);
+    return out.join('\n');
+  });
+  const shaders = new Map(), ready = new Map();
+  const shader = (kind, n) => {
+    const key = kind + ':' + n;
+    if (!shaders.has(key)) { const s = gl.createShader(kind); gl.shaderSource(s, full[n]); gl.compileShader(s); shaders.set(key, s); }
+    return shaders.get(key);
+  };
+  const name = (attribs, varyings) => JSON.stringify([Object.keys(attribs).sort().map((n) => [n, attribs[n]]), varyings]);
+  const made = data.programs.map(([v, f, attribs, varyings]) => {
+    const p = gl.createProgram();
+    gl.attachShader(p, shader(gl.VERTEX_SHADER, v));
+    gl.attachShader(p, shader(gl.FRAGMENT_SHADER, f));
+    for (const n in attribs) gl.bindAttribLocation(p, attribs[n], n);
+    if (varyings) gl.transformFeedbackVaryings(p, varyings[0], varyings[1]);
+    gl.linkProgram(p);
+    const key = v + ',' + f + ',' + name(attribs, varyings);
+    (ready.get(key) || ready.set(key, []).get(key)).push(p);
+    return p;
+  });
+  const now = made.slice(0, data.first || made.length);  // the title screen's; the rest finish while people look at the menu
+  let going = now;
+  while (going.length && !gl.isContextLost()) {
+    await new Promise((r) => setTimeout(r, 100));
+    going = going.filter((p) => !gl.getProgramParameter(p, par.COMPLETION_STATUS_KHR));
+    parts.looks = 1 - going.length / now.length;
+    show();
+  }
+  const bad = now.filter((p) => !gl.getProgramParameter(p, gl.LINK_STATUS));
+  if (bad.length) console.warn('DH WEB ' + bad.length + ' materials failed: ' + gl.getProgramInfoLog(bad[0]));
+  console.log('DH WEB ' + now.length + ' of ' + made.length + ' materials ready in ' + Math.round(performance.now() - t0) + ' ms');
+  handOver(gl, new Map(full.map((t, n) => [t, n])), ready, name);
+}
+function handOver(gl, number, ready, name) {
+  // The game's own program objects stay as they are; each one that matches carries the finished one (.made), and every call
+  // about a program goes to that.
+  const own = {};
+  const wrap = (f, fn) => { own[f] = gl[f].bind(gl); gl[f] = fn; };
+  let used = 0, missed = 0;
+  window.dhMaterials = () => ({ used, missed });
+  wrap('shaderSource', (s, t) => { s.text = t; s.known = number.get(t); own.shaderSource(s, t); });
+  wrap('compileShader', (s) => { if (s.known === undefined) own.compileShader(s); else s.waiting = true; });
+  wrap('getShaderParameter', (s, q) => (s.waiting && q === gl.COMPILE_STATUS ? true : own.getShaderParameter(s, q)));
+  wrap('getShaderInfoLog', (s) => (s.waiting ? '' : own.getShaderInfoLog(s)));
+  wrap('attachShader', (p, s) => { (p.parts = p.parts || []).push(s); own.attachShader(p, s); });
+  wrap('bindAttribLocation', (p, i, n) => { (p.attribs = p.attribs || {})[n] = i; own.bindAttribLocation(p, i, n); });
+  wrap('transformFeedbackVaryings', (p, v, m) => { p.varyings = [v, m]; own.transformFeedbackVaryings(p, v, m); });
+  wrap('linkProgram', (p) => {
+    const two = p.parts || [];
+    const of = (kind) => (two.find((s) => own.getShaderParameter(s, gl.SHADER_TYPE) === kind) || {}).known;
+    const have = ready.get(of(gl.VERTEX_SHADER) + ',' + of(gl.FRAGMENT_SHADER) + ',' + name(p.attribs || {}, p.varyings || null));
+    if (have && have.length && own.getProgramParameter(have[0], gl.LINK_STATUS)) { p.made = have.pop(); used++; return; }
+    missed++;
+    two.forEach((s) => { if (s.waiting) { s.waiting = false; own.compileShader(s); } });
+    own.linkProgram(p);
+  });
+  for (const f of ['getProgramParameter', 'getProgramInfoLog', 'useProgram', 'getUniformLocation', 'getActiveUniform', 'getActiveAttrib',
+    'getAttribLocation', 'getUniformBlockIndex', 'uniformBlockBinding', 'getActiveUniforms', 'getActiveUniformBlockParameter',
+    'getActiveUniformBlockName', 'getUniformIndices', 'getFragDataLocation', 'getTransformFeedbackVarying', 'validateProgram'])
+    wrap(f, (p, ...x) => own[f](p && p.made ? p.made : p, ...x));
+  wrap('deleteProgram', (p) => { if (p && p.made) own.deleteProgram(p.made); own.deleteProgram(p); });
+}
+if (missing.length) {
+  fail('This browser is missing something the game needs: ' + missing.join(', ') + '. Try an up-to-date Chrome, Edge or Firefox.');
+} else {
+  const engine = new Engine(config);
+  const warm = materials().catch((e) => console.warn('DH WEB materials', e)).then(() => { parts.looks = 1; show(); });
+  const start = engine.start.bind(engine);
+  engine.start = async () => {  // startGame loads the files, then starts: hold that until the materials are ready
+    await warm;
+    show('Opening the house...');
+    await new Promise((r) => setTimeout(r, 50));  // let that be drawn
+    await start();
+  };
+  engine.startGame({ onProgress: (now, total) => { if (total > 0) { parts.game = Math.min(1, now / total); show(); } } })
+    .then(() => { load.style.display = 'none'; document.getElementById('canvas').focus(); },
+      (e) => { console.error(e); fail('The game could not start: ' + (e && e.message ? e.message : e)); });
+}
+</script>
+</body>
+</html>
+
